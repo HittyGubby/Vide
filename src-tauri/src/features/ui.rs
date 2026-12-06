@@ -1983,6 +1983,58 @@ pub async fn save_last_played(
         .map_err(|e| e.to_string())
 }
 
+// ── Online cache audit ───────────────────────────────────────────
+
+static CACHE_AUDIT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Download every online song into the cache and write an audit report.
+///
+/// Long-running: the command starts a background task and returns immediately.
+/// Progress arrives as `vide:cache-audit-progress`, and completion as
+/// `vide:cache-audit-done` (or `vide:cache-audit-error`).
+#[tauri::command]
+pub async fn cache_audit_online_songs(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if CACHE_AUDIT_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("已有一个缓存任务在运行".to_string());
+    }
+
+    let db = state.db.clone();
+    let plugins = state.plugins.clone();
+    let data_dir = crate::app_data_dir();
+    let progress_app = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let progress: Option<crate::features::batch_cache::AuditProgressFn> =
+            Some(std::sync::Arc::new(move |payload| {
+                let _ = progress_app.emit("vide:cache-audit-progress", &payload);
+            }));
+        let result = crate::features::batch_cache::cache_and_audit(
+            db,
+            plugins,
+            data_dir,
+            3,
+            progress,
+        )
+        .await;
+        match result {
+            Ok(report) => {
+                let _ = app.emit("vide:cache-audit-done", &report);
+            }
+            Err(error) => {
+                let _ = app.emit("vide:cache-audit-error", error);
+            }
+        }
+        CACHE_AUDIT_RUNNING.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
 // ── Search ───────────────────────────────────────────────────────
 
 #[tauri::command]

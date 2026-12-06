@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod metadata;
 pub mod tags;
 pub mod cache;
+pub mod batch_cache;
 pub mod importer;
 pub mod library;
 pub mod search;

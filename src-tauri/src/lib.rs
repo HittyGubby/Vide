@@ -257,6 +257,7 @@ pub fn run() {
             features::ui::fetch_remote_image,
             features::ui::get_cache_stats,
             features::ui::clear_cache_kind,
+            features::ui::cache_audit_online_songs,
             // Tags
             features::ui::get_meta_tags,
             features::ui::get_tag_history,
