@@ -25,6 +25,9 @@ export class ColumnLayout {
   prefs = $state<TableColumnPrefs>({ sizing: {}, order: [], visibility: {} });
 
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Loading finishes asynchronously; nothing may be persisted before it. */
+  private ready = false;
+  private pendingSave = false;
 
   constructor(defs: TableColumnDef[], storageKey: string) {
     this.defs = defs;
@@ -132,7 +135,9 @@ export class ColumnLayout {
 
   setOrder(order: string[]): void {
     this.prefs = { ...this.prefs, order };
-    this.save();
+    // Column order is a discrete choice: persist immediately so closing the
+    // app right after dragging cannot lose it.
+    this.flush();
   }
 
   /** Move `sourceId` to `targetId`'s position (drag reorder). */
@@ -147,7 +152,9 @@ export class ColumnLayout {
 
   setVisibility(visibility: Record<string, boolean>): void {
     this.prefs = { ...this.prefs, visibility };
-    this.save();
+    // Same as reordering: hiding a column must survive an immediate restart,
+    // so do not sit on a debounce timer.
+    this.flush();
   }
 
   /** Toggle one column; the last visible column cannot be hidden. */
@@ -162,16 +169,28 @@ export class ColumnLayout {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
-      void saveClientState(this.storageKey, $state.snapshot(this.prefs));
+      this.write();
     }, 250);
   }
 
-  /** Write immediately (component teardown). */
+  /** Write immediately (discrete changes and component teardown). */
   flush(): void {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
     }
+    this.write();
+  }
+
+  private write(): void {
+    // A ResizeObserver can fire before the stored layout finished loading;
+    // writing then would overwrite the saved layout with the defaults. Wait
+    // for load() and flush the pending write afterwards.
+    if (!this.ready) {
+      this.pendingSave = true;
+      return;
+    }
+    this.pendingSave = false;
     void saveClientState(this.storageKey, $state.snapshot(this.prefs));
   }
 
@@ -184,17 +203,19 @@ export class ColumnLayout {
     if (stored) {
       this.prefs = normalizeColumnPrefs(this.defs, stored);
       if (legacyKey) localStorage.removeItem(legacyKey);
-      return;
+    } else if (legacyKey) {
+      try {
+        const legacy = localStorage.getItem(legacyKey);
+        if (legacy) {
+          this.prefs = normalizeColumnPrefs(this.defs, JSON.parse(legacy));
+          this.pendingSave = true;
+          localStorage.removeItem(legacyKey);
+        }
+      } catch {
+        /* ignore corrupt legacy data */
+      }
     }
-    if (!legacyKey) return;
-    try {
-      const legacy = localStorage.getItem(legacyKey);
-      if (!legacy) return;
-      this.prefs = normalizeColumnPrefs(this.defs, JSON.parse(legacy));
-      this.flush();
-      localStorage.removeItem(legacyKey);
-    } catch {
-      /* ignore corrupt legacy data */
-    }
+    this.ready = true;
+    if (this.pendingSave) this.flush();
   }
 }

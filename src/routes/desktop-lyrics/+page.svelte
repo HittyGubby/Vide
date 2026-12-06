@@ -95,6 +95,22 @@
     // show up here immediately.
     const unlistenSettings = listen("vide:settings-changed", () => void settingsStore.load());
 
+    // Pointer moves are handled at the window level: once a resize starts the
+    // window itself moves/resizes under the cursor, so the handle can stop
+    // receiving pointerup. Without this the gesture never ended and the window
+    // kept following the mouse after the button was released.
+    const onPointerMove = (event: PointerEvent) => {
+      if (!resize) return;
+      void applyResize(event);
+    };
+    const onPointerUp = () => {
+      if (resize || resizeCapture) endResize();
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("blur", onPointerUp);
+
     // Persist the window geometry so it re-opens where the user left it.
     let disposed = false;
     void (async () => {
@@ -116,6 +132,11 @@
       if (pulseTimer) clearTimeout(pulseTimer);
       if (geometryTimer) clearTimeout(geometryTimer);
       for (const off of geometryOffs.splice(0)) off();
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("blur", onPointerUp);
+      endResize();
       void unlistenShown.then((fn) => fn());
       void unlistenSettings.then((fn) => fn());
     };
@@ -163,16 +184,46 @@
     w: number;
     h: number;
   } | null = null;
+  // The handle that owns the active pointer capture, if any.
+  let resizeCapture: { el: HTMLElement; pointerId: number } | null = null;
+
+  function endResize() {
+    const capture = resizeCapture;
+    resizeCapture = null;
+    resize = null;
+    if (capture) {
+      try {
+        if (capture.el.hasPointerCapture(capture.pointerId)) {
+          capture.el.releasePointerCapture(capture.pointerId);
+        }
+      } catch {
+        /* capture already gone */
+      }
+    }
+  }
 
   async function onResizeStart(e: PointerEvent, edge: Edge) {
     if (locked || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    // Capture synchronously: otherwise a pointerup that lands while the
+    // handle geometry is still being read is lost and the resize gesture never
+    // ends (the window keeps following the mouse).
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    resizeCapture = { el, pointerId: e.pointerId };
     const [factor, pos, size] = await Promise.all([
       appWindow.scaleFactor(),
       appWindow.outerPosition(),
       appWindow.outerSize(),
     ]);
+    // The user already released the button while the geometry was loading.
+    if (!resizeCapture || resizeCapture.pointerId !== e.pointerId) return;
     resize = {
       edge,
       startX: e.screenX,
@@ -182,11 +233,16 @@
       w: size.width / factor,
       h: size.height / factor,
     };
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   async function applyResize(e: PointerEvent) {
     if (!resize) return;
+    // Fallback for a lost pointerup (window moved under the cursor, capture
+    // revoked, ...): a move with no pressed button always ends the gesture.
+    if (e.buttons === 0) {
+      endResize();
+      return;
+    }
     const r = resize;
     const dx = e.screenX - r.startX;
     const dy = e.screenY - r.startY;
@@ -209,12 +265,6 @@
     }
   }
 
-  function onResizeEnd(e: PointerEvent) {
-    if (!resize) return;
-    resize = null;
-    const el = e.currentTarget as HTMLElement;
-    if (el?.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -253,9 +303,13 @@
         data-tauri-drag-region="false"
         role="presentation"
         onpointerdown={(e) => onResizeStart(e, edge)}
-        onpointermove={applyResize}
-        onpointerup={onResizeEnd}
-        onpointercancel={onResizeEnd}
+        onmousedown={(e) => {
+          // pointerdown's stopPropagation does not stop the synthesized
+          // mousedown, which Tauri's drag-region script listens to. Without
+          // this the native window drag could start on top of a resize.
+          e.preventDefault();
+          e.stopPropagation();
+        }}
       ></div>
     {/each}
   {/if}

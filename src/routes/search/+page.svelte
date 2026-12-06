@@ -28,6 +28,7 @@
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { downloadManyWeb } from "$lib/download";
   import { formatDuration } from "$lib/songDisplay";
+  import { loadClientState, saveClientState } from "$lib/clientState";
   import type { PlaybackStatus, PluginState, SearchResultItem, Song, Tag as SongTag } from "$lib/types";
 
   let pluginState = $state<PluginState | null>(null);
@@ -321,7 +322,18 @@
       pluginState = null;
     }
     const list = platformsFrom(pluginState);
-    if (list.length > 0 && !list.some((item) => item.id === searchPage.activePlatform)) {
+    if (list.length === 0) return;
+
+    // Reopen on the platform the user last searched with. The store lives for
+    // the app session; this restores it after a restart.
+    if (!searchPage.activePlatform) {
+      const saved = await loadClientState<string>("search.platform");
+      if (saved && list.some((item) => item.id === saved)) {
+        searchPage.activePlatform = saved;
+      }
+    }
+
+    if (!list.some((item) => item.id === searchPage.activePlatform)) {
       searchPage.activePlatform = list[0].id;
     }
   }
@@ -396,6 +408,7 @@
 
   function selectPlatform(id: string) {
     searchPage.activePlatform = id;
+    void saveClientState("search.platform", id);
     if (searchPage.searched && !searchPage.urlMode) doSearch();
   }
 
