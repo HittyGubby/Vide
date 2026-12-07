@@ -1590,20 +1590,15 @@ pub struct CacheStat {
 }
 
 pub(crate) fn image_cache_dir() -> PathBuf {
-    crate::app_data_dir().join("cache").join("images")
+    crate::app_data_dir().join("assets").join("images")
 }
 
 /// Count the files directly inside `dir` and their total size.
-async fn dir_stats(dir: &Path) -> (u64, u64) {
+pub(crate) async fn dir_stats(dir: &Path) -> (u64, u64) {
     let mut count = 0u64;
     let mut size = 0u64;
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
-            // The image cache stores a `.type` sidecar next to each image;
-            // it is not a cache entry of its own.
-            if entry.path().extension().and_then(|value| value.to_str()) == Some("type") {
-                continue;
-            }
             if let Ok(meta) = entry.metadata().await {
                 if meta.is_file() {
                     count += 1;
@@ -1618,6 +1613,19 @@ async fn dir_stats(dir: &Path) -> (u64, u64) {
 /// Count/size of the image cache; shared by the Tauri command and the server.
 pub(crate) async fn image_cache_stats() -> (u64, u64) {
     dir_stats(&image_cache_dir()).await
+}
+
+/// Remove every file directly inside an asset directory; returns the count.
+pub(crate) async fn clear_dir(dir: &Path) -> u64 {
+    let mut removed = 0u64;
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if tokio::fs::remove_file(entry.path()).await.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Count files of one asset kind on disk (authoritative size).
@@ -1647,31 +1655,40 @@ pub async fn get_cache_stats(state: tauri::State<'_, AppState>) -> Result<Vec<Ca
     let (audio_count, audio_size) = asset_disk_stats(&state.db, AssetKind::Audio).await;
     let (lyrics_count, lyrics_size) = asset_disk_stats(&state.db, AssetKind::Lyrics).await;
     let (cover_count, cover_size) = asset_disk_stats(&state.db, AssetKind::Cover).await;
+    let analysis_dir =
+        crate::features::analysis::analysis_dir(&crate::app_data_dir());
+    let (analysis_count, analysis_size) = dir_stats(&analysis_dir).await;
 
     Ok(vec![
         CacheStat {
             kind: "image".to_string(),
-            label: "图片缓存".to_string(),
+            label: "图片".to_string(),
             count: image_count,
             size: Some(image_size),
         },
         CacheStat {
             kind: "audio".to_string(),
-            label: "音频缓存".to_string(),
+            label: "音频".to_string(),
             count: audio_count,
             size: Some(audio_size),
         },
         CacheStat {
             kind: "lyrics".to_string(),
-            label: "歌词缓存".to_string(),
+            label: "歌词".to_string(),
             count: lyrics_count,
             size: Some(lyrics_size),
         },
         CacheStat {
             kind: "cover".to_string(),
-            label: "封面缓存".to_string(),
+            label: "封面".to_string(),
             count: cover_count,
             size: Some(cover_size),
+        },
+        CacheStat {
+            kind: "analysis".to_string(),
+            label: "音频分析".to_string(),
+            count: analysis_count,
+            size: Some(analysis_size),
         },
     ])
 }
@@ -1684,15 +1701,13 @@ pub async fn clear_cache_kind(
 ) -> Result<u64, String> {
     use crate::models::asset::AssetKind;
 
-    if kind == "image" {
-        let dir = image_cache_dir();
-        let (count, _) = dir_stats(&dir).await;
-        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                let _ = tokio::fs::remove_file(entry.path()).await;
-            }
-        }
-        return Ok(count);
+    if kind == "image" || kind == "analysis" {
+        let dir = if kind == "image" {
+            image_cache_dir()
+        } else {
+            crate::features::analysis::analysis_dir(&crate::app_data_dir())
+        };
+        return Ok(clear_dir(&dir).await);
     }
 
     let kind = AssetKind::parse(&kind)

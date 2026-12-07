@@ -562,8 +562,8 @@ async fn image_proxy(
     image_response(&content_type, bytes)
 }
 
-/// Derive the MIME type from the payload itself, so the cache can keep one
-/// file per image instead of a data file plus a `.type` sidecar.
+/// Derive the MIME type from the payload itself, so the image store keeps
+/// one file per image and no MIME sidecar.
 fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
@@ -1778,11 +1778,15 @@ async fn cache_stats(
         }
     }
     let (image_count, image_size) = crate::features::ui::image_cache_stats().await;
+    let analysis_dir =
+        crate::features::analysis::analysis_dir(&state.data_dir);
+    let (analysis_count, analysis_size) = crate::features::ui::dir_stats(&analysis_dir).await;
     Ok(Json(json!([
-        { "kind": "image", "label": "图片缓存", "count": image_count, "size": image_size },
-        { "kind": "audio", "label": "音频缓存", "count": counts[0], "size": sizes[0] },
-        { "kind": "lyrics", "label": "歌词缓存", "count": counts[1], "size": sizes[1] },
-        { "kind": "cover", "label": "封面缓存", "count": counts[2], "size": sizes[2] },
+        { "kind": "image", "label": "图片", "count": image_count, "size": image_size },
+        { "kind": "audio", "label": "音频", "count": counts[0], "size": sizes[0] },
+        { "kind": "lyrics", "label": "歌词", "count": counts[1], "size": sizes[1] },
+        { "kind": "cover", "label": "封面", "count": counts[2], "size": sizes[2] },
+        { "kind": "analysis", "label": "音频分析", "count": analysis_count, "size": analysis_size },
     ])))
 }
 
@@ -1826,8 +1830,15 @@ async fn clear_cache(
     use crate::models::asset::AssetKind;
 
     require_csrf(&state, &headers)?;
-    if request.kind == "image" {
-        return Ok(Json(json!({ "removed": 0 })));
+    if request.kind == "image" || request.kind == "analysis" {
+        let dir = if request.kind == "image" {
+            crate::features::ui::image_cache_dir()
+        } else {
+            crate::features::analysis::analysis_dir(&state.data_dir)
+        };
+        let removed = crate::features::ui::clear_dir(&dir).await;
+        audit(&state, "cache_clear", &request.kind);
+        return Ok(Json(json!({ "removed": removed })));
     }
     let kind = AssetKind::parse(&request.kind).ok_or(StatusCode::BAD_REQUEST)?;
     let assets = state

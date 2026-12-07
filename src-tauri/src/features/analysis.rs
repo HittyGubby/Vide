@@ -29,8 +29,8 @@ struct CachedAnalysis {
     lufs: Option<f64>,
 }
 
-fn cache_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("cache").join("analysis")
+pub(crate) fn analysis_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("assets").join("analysis")
 }
 
 fn cache_file(data_dir: &Path, song_id: &str) -> PathBuf {
@@ -46,7 +46,7 @@ fn cache_file(data_dir: &Path, song_id: &str) -> PathBuf {
             }
         })
         .collect();
-    cache_dir(data_dir).join(format!("{safe}.json"))
+    analysis_dir(data_dir).join(format!("{safe}.json"))
 }
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -101,7 +101,7 @@ pub async fn get_or_analyze(
         lufs: analysis.lufs,
     };
     if let Ok(json) = serde_json::to_string(&cached) {
-        if tokio::fs::create_dir_all(cache_dir(data_dir)).await.is_ok() {
+        if tokio::fs::create_dir_all(analysis_dir(data_dir)).await.is_ok() {
             let tmp = file.with_extension("tmp");
             if tokio::fs::write(&tmp, json).await.is_ok() {
                 let _ = tokio::fs::rename(&tmp, &file).await;

@@ -31,13 +31,6 @@ pub fn scan_directory(
     })
 }
 
-/// Ensure the cache subdirectory exists inside `base`, returning `base/cache/`.
-pub fn ensure_cache_dir(base: &Path) -> io::Result<PathBuf> {
-    let cache_path = base.join("cache");
-    fs::create_dir_all(&cache_path)?;
-    Ok(cache_path)
-}
-
 /// Read the first and last `chunk_size` bytes of a file.
 /// If the file is smaller than 2 * chunk_size, reads the whole file and splits.
 pub fn read_first_last_chunks(path: &Path, chunk_size: usize) -> io::Result<(Vec<u8>, Vec<u8>)> {

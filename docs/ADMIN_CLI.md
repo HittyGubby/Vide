@@ -16,6 +16,14 @@ Default data dir is the platform app data dir (for example
 the local library was migrated manually once. Stop the desktop app and
 vide.service before bulk writes against the same database.
 
+Everything the app stores as a file lives under assets/:
+
+    assets/audio      audio files
+    assets/lyrics     lyrics files
+    assets/covers     per-song covers
+    assets/images     remote image cache (keyed by URL hash)
+    assets/analysis   playback analysis (recomputable)
+
 ## Output contract
 
 - stdout: JSON (or JSONL with --jsonl).
