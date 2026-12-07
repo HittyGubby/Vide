@@ -12,9 +12,9 @@ The client does not carry management UI; use this binary from scripts.
     vide-admin --data-dir ~/.local/share/vide get status --pretty
 
 Default data dir is the platform app data dir (for example
-~/.local/share/vide). One-time storage migration runs automatically on open
-when the schema version is old; it is not a CLI command. Stop the desktop app
-and vide.service before bulk writes against the same database.
+~/.local/share/vide). Storage layout migration is not part of the runtime;
+the local library was migrated manually once. Stop the desktop app and
+vide.service before bulk writes against the same database.
 
 ## Output contract
 
@@ -52,7 +52,7 @@ Exit codes: 0 success, 1 command error, 2 usage error.
   path to get lyrics/cover bytes.
 - get parse parses an online list URL; it does not write to the database.
   Select entries in your script, then set create.
-- get status is read-only (version, storage version, library/assets/plugins).
+- get status is read-only (version, library/assets/plugins).
 - get config is the writable management config; use set config.
 
 Examples:

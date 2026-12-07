@@ -103,10 +103,6 @@ impl AdminContext {
         })
     }
 
-    pub async fn schema_version(&self) -> i64 {
-        self.db.schema_version().await
-    }
-
     pub async fn select_songs(
         &self,
         ids: &[String],
@@ -370,7 +366,6 @@ impl AdminContext {
         let songs = self.db.list_library_songs().await?;
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "storage_version": self.schema_version().await,
             "library_songs": songs.len(),
             "assets": asset_counts,
             "asset_sizes": asset_sizes,

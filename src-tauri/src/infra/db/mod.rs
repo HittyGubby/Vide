@@ -39,7 +39,7 @@ macro_rules! create_table {
     }};
 }
 
-async fn ensure_tables(db: &DatabaseConnection, data_dir: &Path) -> Result<(), DbErr> {
+async fn ensure_tables(db: &DatabaseConnection) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
     let schema = Schema::new(backend);
 
@@ -49,10 +49,6 @@ async fn ensure_tables(db: &DatabaseConnection, data_dir: &Path) -> Result<(), D
     create_table!(db, schema, backend, entity::tag::Entity);
     create_table!(db, schema, backend, entity::song_asset::Entity);
     create_table!(db, schema, backend, entity::setting::Entity);
-
-    // CREATE TABLE IF NOT EXISTS never adds columns to an existing database,
-    // so new columns are applied with an explicit ALTER TABLE migration.
-    ensure_song_columns(db).await?;
 
     // Tag usage history is independent of the songs currently in the library.
     db.execute(Statement::from_string(
@@ -69,20 +65,8 @@ async fn ensure_tables(db: &DatabaseConnection, data_dir: &Path) -> Result<(), D
     .await?;
 
     ensure_lyrics_fts(db).await?;
-    migrate_storage(db, data_dir).await?;
 
     Ok(())
-}
-
-async fn table_exists(db: &DatabaseConnection, name: &str) -> Result<bool, DbErr> {
-    let rows = db
-        .query_all(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-            vec![name.to_string().into()],
-        ))
-        .await?;
-    Ok(!rows.is_empty())
 }
 
 /// Full-text index over lyrics files. The index is derived: it can be rebuilt
@@ -107,273 +91,6 @@ async fn ensure_lyrics_fts(db: &DatabaseConnection) -> Result<(), DbErr> {
     if let Some(error) = last_error {
         tracing::warn!("lyrics FTS unavailable: {error}");
     }
-    Ok(())
-}
-
-/// Add columns introduced after the first release to existing databases.
-async fn ensure_song_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
-    let backend = db.get_database_backend();
-    let rows = db
-        .query_all(Statement::from_string(
-            backend,
-            "PRAGMA table_info(songs)".to_owned(),
-        ))
-        .await?;
-    let has_play_count = rows.iter().any(|row| {
-        row.try_get_by_index::<String>(1)
-            .map(|name| name == "play_count")
-            .unwrap_or(false)
-    });
-    if !has_play_count {
-        db.execute(Statement::from_string(
-            backend,
-            "ALTER TABLE songs ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0".to_owned(),
-        ))
-        .await?;
-    }
-    Ok(())
-}
-
-async fn upsert_asset_row(
-    db: &DatabaseConnection,
-    song_id: &str,
-    kind: AssetKind,
-    path: &Path,
-    size: u64,
-    source: &str,
-    last_used: u64,
-    valid: bool,
-    mtime: u64,
-) -> Result<(), DbErr> {
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT INTO song_assets (song_id, kind, path, size, source, last_used, valid, mtime)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(song_id, kind) DO UPDATE SET
-           path = excluded.path, size = excluded.size, source = excluded.source,
-           last_used = excluded.last_used, valid = excluded.valid, mtime = excluded.mtime",
-        vec![
-            song_id.to_string().into(),
-            kind.as_str().to_string().into(),
-            path.to_string_lossy().to_string().into(),
-            (size as i64).into(),
-            source.to_string().into(),
-            (last_used as i64).into(),
-            (if valid { 1i64 } else { 0i64 }).into(),
-            (mtime as i64).into(),
-        ],
-    ))
-    .await?;
-    Ok(())
-}
-
-fn file_identity(path: &Path) -> (u64, u64) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (0, 0);
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    (meta.len(), mtime)
-}
-
-/// Move legacy cache files into assets/audio and move their rows into
-/// song_assets. Runs once; the legacy table is dropped afterwards.
-async fn migrate_cache_entries(db: &DatabaseConnection, data_dir: &Path) -> Result<(), DbErr> {
-    if !table_exists(db, "cache_entries").await? {
-        return Ok(());
-    }
-    let rows = db
-        .query_all(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT song_id, path, size, source, last_used, valid
-             FROM cache_entries ORDER BY valid DESC, last_used DESC"
-                .to_owned(),
-        ))
-        .await?;
-
-    let audio_dir = data_dir.join("assets").join("audio");
-    let _ = std::fs::create_dir_all(&audio_dir);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-
-    let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        let song_id: String = row.try_get_by_index(0)?;
-        if !seen.insert(song_id.clone()) {
-            continue;
-        }
-        let old_path = PathBuf::from(row.try_get_by_index::<String>(1)?);
-        let recorded_size: i64 = row.try_get_by_index(2).unwrap_or(0);
-        let source: String = row.try_get_by_index(3).unwrap_or_default();
-        let last_used: i64 = row.try_get_by_index(4).unwrap_or(now as i64);
-        let valid: i64 = row.try_get_by_index(5).unwrap_or(1);
-
-        let dest = audio_dir.join(format!("{song_id}.media"));
-        if old_path != dest {
-            if old_path.exists() {
-                if dest.exists() {
-                    let _ = std::fs::remove_file(&old_path);
-                } else if std::fs::rename(&old_path, &dest).is_err() {
-                    if std::fs::copy(&old_path, &dest).is_ok() {
-                        let _ = std::fs::remove_file(&old_path);
-                    }
-                }
-            }
-        }
-
-        let (size, mtime) = file_identity(&dest);
-        let size = if size > 0 {
-            size
-        } else {
-            recorded_size.max(0) as u64
-        };
-        let is_valid = valid != 0 && dest.exists();
-        upsert_asset_row(
-            db,
-            &song_id,
-            AssetKind::Audio,
-            &dest,
-            size,
-            &source,
-            last_used.max(0) as u64,
-            is_valid,
-            mtime,
-        )
-        .await?;
-    }
-
-    db.execute(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "DROP TABLE cache_entries".to_owned(),
-    ))
-    .await?;
-    Ok(())
-}
-
-/// Move metadata.lyrics into assets/lyrics and build the FTS index.
-async fn migrate_lyrics(db: &DatabaseConnection, data_dir: &Path) -> Result<(), DbErr> {
-    let rows = db
-        .query_all(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT song_id, metadata_json FROM songs".to_owned(),
-        ))
-        .await?;
-    let lyrics_dir = data_dir.join("assets").join("lyrics");
-    let _ = std::fs::create_dir_all(&lyrics_dir);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-
-    for row in rows {
-        let song_id: String = row.try_get_by_index(0)?;
-        let raw: String = row.try_get_by_index(1)?;
-        let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(object) = value.as_object_mut() else {
-            continue;
-        };
-        let lyrics = object
-            .get("lyrics")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        if let Some(text) = lyrics.as_deref().filter(|text| !text.trim().is_empty()) {
-            let path = lyrics_dir.join(format!("{song_id}.lrc"));
-            if std::fs::write(&path, text).is_err() {
-                // Keep the JSON value if the file cannot be written, so the
-                // lyrics are not lost.
-                continue;
-            }
-            let (size, mtime) = file_identity(&path);
-            upsert_asset_row(
-                db,
-                &song_id,
-                AssetKind::Lyrics,
-                &path,
-                size,
-                "migrated",
-                now,
-                true,
-                mtime,
-            )
-            .await?;
-            let _ = db
-                .execute(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "DELETE FROM lyrics_fts WHERE song_id = ?",
-                    vec![song_id.clone().into()],
-                ))
-                .await;
-            let _ = db
-                .execute(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "INSERT INTO lyrics_fts (song_id, text) VALUES (?, ?)",
-                    vec![song_id.clone().into(), text.to_string().into()],
-                ))
-                .await;
-        }
-
-        // Remove null/empty values too, not only migrated text.
-        if object.remove("lyrics").is_some() {
-            let updated = serde_json::to_string(&value).unwrap_or(raw);
-            db.execute(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "UPDATE songs SET metadata_json = ? WHERE song_id = ?",
-                vec![updated.into(), song_id.into()],
-            ))
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-/// Playlists are no longer part of the data model (lists are queries).
-async fn migrate_playlists(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        "DROP TABLE IF EXISTS playlist_entries",
-        "DROP TABLE IF EXISTS playlists",
-    ] {
-        db.execute(Statement::from_string(DatabaseBackend::Sqlite, sql.to_owned()))
-            .await?;
-    }
-    Ok(())
-}
-
-/// Storage layout version. Bump when a migration must run again.
-const STORAGE_VERSION: i64 = 2;
-
-async fn storage_version(db: &DatabaseConnection) -> i64 {
-    db.query_one(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "PRAGMA user_version".to_owned(),
-    ))
-    .await
-    .ok()
-    .flatten()
-    .and_then(|row| row.try_get_by_index::<i64>(0).ok())
-    .unwrap_or(0)
-}
-
-async fn migrate_storage(db: &DatabaseConnection, data_dir: &Path) -> Result<(), DbErr> {
-    if storage_version(db).await >= STORAGE_VERSION {
-        return Ok(());
-    }
-    migrate_cache_entries(db, data_dir).await?;
-    migrate_lyrics(db, data_dir).await?;
-    migrate_playlists(db).await?;
-    db.execute(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        format!("PRAGMA user_version = {STORAGE_VERSION}"),
-    ))
-    .await?;
     Ok(())
 }
 
@@ -404,7 +121,7 @@ impl Database {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        ensure_tables(&conn, &data_dir).await?;
+        ensure_tables(&conn).await?;
 
         Ok(Database { conn, data_dir })
     }
@@ -420,16 +137,12 @@ impl Database {
         // Tests never have legacy cache/playlist tables, so this directory is
         // only a placeholder for the migration helpers.
         let data_dir = std::env::temp_dir().join(format!("vide-db-{}", std::process::id()));
-        ensure_tables(&conn, &data_dir).await?;
+        ensure_tables(&conn).await?;
         Ok(Database { conn, data_dir })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub async fn schema_version(&self) -> i64 {
-        storage_version(&self.conn).await
     }
 
     // ── Songs ─────────────────────────────────────────────────────
@@ -1763,66 +1476,6 @@ mod tests {
         let results = db.query_songs(&filter).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id.0, "s1");
-    }
-
-    /// Run the storage migration against a data directory.
-    ///
-    /// VIDE_MIGRATE_DIR points at a copy of the app data dir for a dry run;
-    /// without it the real app dir is migrated (stop vide/vide.service first).
-    #[tokio::test]
-    #[ignore = "migrates cache entries, lyrics and playlists"]
-    async fn migrate_database() {
-        let dir = std::env::var("VIDE_MIGRATE_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| crate::app_data_dir());
-        let db = Database::open(&dir.join("vide.db")).await.unwrap();
-        let assets = db.list_assets().await.unwrap();
-        let audio = assets.iter().filter(|a| a.kind == AssetKind::Audio).count();
-        let lyrics = assets.iter().filter(|a| a.kind == AssetKind::Lyrics).count();
-        eprintln!(
-            "migration done: {} assets ({} audio, {} lyrics) in {}",
-            assets.len(),
-            audio,
-            lyrics,
-            dir.display()
-        );
-        let hits = db.search_lyrics("love").await.unwrap_or_default();
-        eprintln!("fts sample 'love': {} songs", hits.len());
-    }
-
-    #[tokio::test]
-    #[ignore = "reconcile asset rows with the files on disk"]
-    async fn reconcile_asset_files() {
-        let dir = std::env::var("VIDE_MIGRATE_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| crate::app_data_dir());
-        let db = Database::open(&dir.join("vide.db")).await.unwrap();
-        let assets = db.list_assets().await.unwrap();
-        let mut fixed = 0usize;
-        for mut asset in assets {
-            let meta = std::fs::metadata(&asset.path).ok();
-            let valid = meta.as_ref().map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mtime = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if asset.valid != valid || asset.size != size || asset.mtime != mtime {
-                asset.valid = valid;
-                asset.size = size;
-                asset.mtime = mtime;
-                db.upsert_asset(&asset).await.unwrap();
-                fixed += 1;
-            }
-        }
-        let assets = db.list_assets().await.unwrap();
-        let valid_audio = assets
-            .iter()
-            .filter(|a| a.kind == AssetKind::Audio && a.valid)
-            .count();
-        eprintln!("reconciled {fixed} assets; valid audio={valid_audio}");
     }
 
     #[tokio::test]
