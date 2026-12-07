@@ -60,13 +60,6 @@ pub fn extract_file_metadata(path: &Path) -> Result<SongMetadata, MetadataError>
         metadata.artist = tag.artist().map(|s| s.to_string());
         metadata.album = tag.album().map(|s| s.to_string());
 
-        // Embedded lyrics (ID3 USLT / Vorbis LYRICS / MP4 ©lyr)
-        use lofty::tag::ItemKey;
-        if let Some(lyrics) = tag.get_string(&ItemKey::Lyrics) {
-            if !lyrics.trim().is_empty() {
-                metadata.lyrics = Some(lyrics.to_string());
-            }
-        }
     }
 
     // File name fallback for title
@@ -78,6 +71,16 @@ pub fn extract_file_metadata(path: &Path) -> Result<SongMetadata, MetadataError>
     }
 
     Ok(metadata)
+}
+
+/// Read only the embedded lyrics tag (ID3 USLT / Vorbis LYRICS / MP4 ©lyr).
+pub fn extract_lyrics(path: &Path) -> Option<String> {
+    use lofty::tag::ItemKey;
+    let tagged_file = read_from_path(path).ok()?;
+    let tag = tagged_file.primary_tag()?;
+    tag.get_string(&ItemKey::Lyrics)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// Update a song's metadata from a local file via the database.

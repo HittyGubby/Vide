@@ -213,14 +213,42 @@ pub fn build_tag_index(tags: &[(SongId, Tag)]) -> TagIndex {
     idx
 }
 
+/// Lyrics CONTAINS results: value -> matching song ids (from FTS).
+pub type LyricsIndex = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
 /// Evaluate a QueryAst against a list of songs with their tags.
 /// Returns the matching songs.
 pub fn evaluate(ast: &QueryAst, songs: &[Song], tag_index: &TagIndex) -> Vec<Song> {
+    evaluate_with_lyrics(ast, songs, tag_index, &LyricsIndex::new())
+}
+
+pub fn evaluate_with_lyrics(
+    ast: &QueryAst,
+    songs: &[Song],
+    tag_index: &TagIndex,
+    lyrics: &LyricsIndex,
+) -> Vec<Song> {
     songs
         .iter()
-        .filter(|song| matches(song, tag_index, ast))
+        .filter(|song| matches(song, tag_index, lyrics, ast))
         .cloned()
         .collect()
+}
+
+/// Collect the values of every TextFilter on the given field (used to batch
+/// FTS lookups before evaluation).
+pub fn collect_text_filters(ast: &QueryAst, field: &str, out: &mut Vec<String>) {
+    match ast {
+        QueryAst::Or(a, b) | QueryAst::And(a, b) => {
+            collect_text_filters(a, field, out);
+            collect_text_filters(b, field, out);
+        }
+        QueryAst::Not(inner) => collect_text_filters(inner, field, out),
+        QueryAst::TextFilter { field: name, value } if name.eq_ignore_ascii_case(field) => {
+            out.push(value.clone());
+        }
+        _ => {}
+    }
 }
 
 /// Lowercase and strip combining marks, so "Björk" matches "bjork".
@@ -275,7 +303,6 @@ fn get_field_value(song: &Song, field: &str) -> String {
             .join(" "),
         "file_name" => song.metadata.file_name.clone().unwrap_or_default(),
         "notes" => song.metadata.notes.clone().unwrap_or_default(),
-        "lyrics" => song.metadata.lyrics.clone().unwrap_or_default(),
         "added_time" => song.metadata.added_time.clone().unwrap_or_default(),
         "duration" => song.metadata.duration.map(|d| d.to_string()).unwrap_or_default(),
         "play_count" => song.metadata.play_count.to_string(),
@@ -283,15 +310,15 @@ fn get_field_value(song: &Song, field: &str) -> String {
     }
 }
 
-fn matches(song: &Song, tag_index: &TagIndex, ast: &QueryAst) -> bool {
+fn matches(song: &Song, tag_index: &TagIndex, lyrics: &LyricsIndex, ast: &QueryAst) -> bool {
     match ast {
         QueryAst::Or(left, right) => {
-            matches(song, tag_index, left) || matches(song, tag_index, right)
+            matches(song, tag_index, lyrics, left) || matches(song, tag_index, lyrics, right)
         }
         QueryAst::And(left, right) => {
-            matches(song, tag_index, left) && matches(song, tag_index, right)
+            matches(song, tag_index, lyrics, left) && matches(song, tag_index, lyrics, right)
         }
-        QueryAst::Not(inner) => !matches(song, tag_index, inner),
+        QueryAst::Not(inner) => !matches(song, tag_index, lyrics, inner),
         QueryAst::TagFilter { namespace, value } => {
             let song_tags = tag_index.get(&song.id.0);
             match song_tags {
@@ -302,6 +329,16 @@ fn matches(song: &Song, tag_index: &TagIndex, ast: &QueryAst) -> bool {
             }
         }
         QueryAst::TextFilter { field, value } => {
+            // Lyrics live in files, not in metadata: use the FTS result set.
+            if field.eq_ignore_ascii_case("lyrics") {
+                if value.trim().is_empty() {
+                    return true;
+                }
+                return lyrics
+                    .get(value)
+                    .map(|ids| ids.contains(&song.id.0))
+                    .unwrap_or(false);
+            }
             // CONTAINS is deliberately loose: split the value into words and
             // require every word (AND), ignoring case and diacritics.
             // "song_metadata" is a fixed macro over the three display fields;

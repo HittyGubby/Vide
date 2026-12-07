@@ -3,6 +3,10 @@ mod infra;
 mod features;
 mod app;
 
+pub mod admin {
+    pub use crate::features::admin::*;
+}
+
 pub mod server;
 
 pub use models::*;
@@ -11,11 +15,6 @@ pub use infra::*;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use tauri::{Emitter, Manager};
-
-/// One-time LX Music library import, reused by the import_lx CLI.
-pub mod lx_import {
-    pub use crate::features::importer::{import_lx_list_at, LxImportReport};
-}
 
 /// Explicit data directory, used by vide-server's `--data-dir`.
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -221,7 +220,6 @@ pub fn run() {
             features::ui::search_online,
             features::ui::resolve_song,
             features::ui::backfill_online_metadata,
-            features::ui::import_playlist_url,
             // Search
             features::ui::fuzzy_search_songs,
             features::ui::autocomplete,
@@ -257,7 +255,6 @@ pub fn run() {
             features::ui::fetch_remote_image,
             features::ui::get_cache_stats,
             features::ui::clear_cache_kind,
-            features::ui::cache_audit_online_songs,
             // Tags
             features::ui::get_meta_tags,
             features::ui::get_tag_history,
@@ -266,9 +263,6 @@ pub fn run() {
             features::ui::remove_tag,
             features::ui::get_song_tags,
             features::ui::get_namespaces,
-            // Playlists
-            features::ui::get_playlist,
-            features::ui::list_playlists,
             // Server
             features::ui::start_server,
             features::ui::stop_server,

@@ -39,7 +39,6 @@ pub struct SongMetadata {
     pub album_override: Option<String>,
 
     // Extended metadata
-    pub lyrics: Option<String>,
     pub notes: Option<String>,
 }
 

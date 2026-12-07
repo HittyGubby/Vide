@@ -38,7 +38,6 @@ export interface SongMetadata {
   display_title?: string;
   artist_override?: string;
   album_override?: string;
-  lyrics?: string;
   notes?: string;
 }
 
@@ -101,19 +100,6 @@ export interface ScanResult {
 export interface FuzzyMatch {
   song: Song;
   score: number;
-}
-
-/* ── Playlist ────────────────────────────────────────── */
-export interface PlaylistEntry {
-  song_id: string;
-  import_order?: number;
-}
-
-export interface Playlist {
-  id: string;
-  name: string;
-  entries: PlaylistEntry[];
-  source: { type: string; file_path?: string };
 }
 
 /* ── Search Preset ───────────────────── */

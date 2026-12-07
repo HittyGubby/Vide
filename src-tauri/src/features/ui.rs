@@ -212,19 +212,18 @@ pub async fn clear_song_cache(
     let song_id = SongId(id.clone());
     let entries = state
         .db
-        .get_cache_entries(&song_id)
+        .get_assets(&song_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    if let Some(entry) = entries.first() {
-        // Remove the on-disk file(s) too.
+    for entry in &entries {
         let _ = std::fs::remove_file(&entry.path);
         let _ = std::fs::remove_file(entry.path.with_extension("tmp"));
     }
 
     state
         .db
-        .delete_cache_entry(&song_id)
+        .delete_assets_for_song(&song_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -624,50 +623,12 @@ pub async fn get_lyrics(
     state: tauri::State<'_, AppState>,
     song_id: String,
 ) -> Result<Option<String>, String> {
-    let song = state
-        .db
-        .get_song(&SongId(song_id))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "song not found".to_string())?;
-
-    // Check stored lyrics first
-    if let Some(lyrics) = &song.metadata.lyrics {
-        if !lyrics.is_empty() {
-            return Ok(Some(lyrics.clone()));
-        }
-    }
-
-    // For a local file, re-read the embedded lyrics tag (e.g. ID3 USLT),
-    // cache it on the song, and return it.
-    if let Some(path) = song.paths.iter().find(|path| path.exists()) {
-        if let Ok(file_meta) = crate::features::metadata::extract_file_metadata(path) {
-            if let Some(lyrics) = &file_meta.lyrics {
-                if !lyrics.is_empty() {
-                    let mut song = song;
-                    song.metadata.lyrics = Some(lyrics.clone());
-                    let _ = state.db.upsert_song(&song).await;
-                    return Ok(Some(lyrics.clone()));
-                }
-            }
-        }
-    }
-
-    // Online lyrics through the platform's lyrics provider.
-    if let Some(plugins) = state.plugins.as_ref() {
-        if let Some(source) = song.sources.first() {
-            if let Ok(Some(lyrics)) = plugins.lyrics(&source.platform, &source.id).await {
-                if !lyrics.text.is_empty() {
-                    let mut song = song;
-                    song.metadata.lyrics = Some(lyrics.text.clone());
-                    let _ = state.db.upsert_song(&song).await;
-                    return Ok(Some(lyrics.text));
-                }
-            }
-        }
-    }
-
-    Ok(None)
+    crate::features::lyrics::fetch_lyrics(
+        &state.db,
+        state.plugins.as_deref(),
+        &SongId(song_id),
+    )
+    .await
 }
 
 /// Queue and play a list of online search results. Search results are created
@@ -1028,101 +989,10 @@ pub async fn backfill_online_metadata(
                 .upsert_song(&song)
                 .await
                 .map_err(|e| e.to_string())?;
-            // The library row only needs metadata; do not ship lyrics back.
-            let mut returned = song.clone();
-            returned.metadata.lyrics = None;
-            updated.push(returned);
+            updated.push(song.clone());
         }
     }
     Ok(updated)
-}
-
-/// Import an online playlist URL (YouTube/Bilibili/etc.) into the library.
-///
-/// Uses the plugin system to resolve the playlist entries, upserts each entry
-/// as a Song in the library, and stores an ordered Playlist referencing them.
-/// Returns the created playlist.
-#[tauri::command]
-pub async fn import_playlist_url(
-    state: tauri::State<'_, AppState>,
-    url: String,
-) -> Result<crate::models::playlist::Playlist, String> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let plugins = state
-        .plugins
-        .as_ref()
-        .ok_or_else(|| "plugin system not available".to_string())?;
-    let items = plugins.playlist(&url).await?;
-    if items.is_empty() {
-        return Err("playlist is empty or not resolvable".to_string());
-    }
-
-    let mut entries: Vec<crate::models::playlist::PlaylistEntry> = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let song_id = crate::infra::hash::song_id_from_source(&item.platform, &item.source_id);
-
-        // Upsert the song if not already present.
-        if state
-            .db
-            .get_song(&song_id)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            let title = item.title.clone();
-            let artist = item.artist.clone().unwrap_or_else(|| "Unknown".to_string());
-            let album = item.album.clone().unwrap_or_else(|| "Unknown".to_string());
-            let song = Song {
-                id: song_id.clone(),
-                title,
-                artist,
-                album,
-                tags: Vec::new(),
-                sources: vec![Source {
-                    platform: item.platform.clone(),
-                    id: item.source_id.clone(),
-                }],
-                paths: Vec::new(),
-                metadata: SongMetadata {
-                    duration: item.duration,
-                    cover_url: item.cover_url.clone(),
-                    added_time: Some(crate::infra::time::now_timestamp()),
-                    ..Default::default()
-                },
-            };
-            state
-                .db
-                .upsert_song(&song)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-
-        entries.push(crate::models::playlist::PlaylistEntry {
-            song_id,
-            import_order: Some((i + 1) as u32),
-        });
-    }
-
-    // Deterministic playlist id from the URL.
-    let mut hasher = DefaultHasher::new();
-    url.hash(&mut hasher);
-    let name = format!("在线导入 {:x}", hasher.finish()).to_string();
-    let playlist = crate::models::playlist::Playlist {
-        id: crate::models::playlist::PlaylistId(format!("online:{:x}", hasher.finish())),
-        name,
-        entries,
-        source: crate::models::playlist::PlaylistSource::Online { url },
-    };
-
-    state
-        .db
-        .upsert_playlist(&playlist)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(playlist)
 }
 
 // ── Search Presets ───────────────────────────────────────────────
@@ -1723,10 +1593,6 @@ pub(crate) fn image_cache_dir() -> PathBuf {
     crate::app_data_dir().join("cache").join("images")
 }
 
-fn audio_cache_dir() -> PathBuf {
-    crate::app_data_dir().join("cache")
-}
-
 /// Count the files directly inside `dir` and their total size.
 async fn dir_stats(dir: &Path) -> (u64, u64) {
     let mut count = 0u64;
@@ -1754,55 +1620,33 @@ pub(crate) async fn image_cache_stats() -> (u64, u64) {
     dir_stats(&image_cache_dir()).await
 }
 
-/// Does this metadata blob carry a non-empty lyrics field?
-fn has_lyrics(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .as_ref()
-        .and_then(|v| v.get("lyrics"))
-        .and_then(|v| v.as_str())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-}
-
-/// Does this metadata blob carry any saved field at all?
-fn has_metadata(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .as_ref()
-        .and_then(|v| v.as_object())
-        .map(|o| o.values().any(|v| !v.is_null()))
-        .unwrap_or(false)
-}
-
-/// Size and usage of every cache the app keeps.
-#[tauri::command]
-pub async fn get_cache_stats(state: tauri::State<'_, AppState>) -> Result<Vec<CacheStat>, String> {
-    let (image_count, image_size) = dir_stats(&image_cache_dir()).await;
-
-    let entries = state
-        .db
-        .list_cache_entries()
-        .await
-        .map_err(|e| e.to_string())?;
-    // Report what is really on disk; a recorded size can be stale if the
-    // file was removed behind our back.
-    let mut audio_size = 0u64;
-    let mut audio_count = 0u64;
-    for entry in &entries {
-        if let Ok(meta) = tokio::fs::metadata(&entry.path).await {
-            audio_count += 1;
-            audio_size += meta.len();
+/// Count files of one asset kind on disk (authoritative size).
+async fn asset_disk_stats(
+    db: &crate::infra::db::Database,
+    kind: crate::models::asset::AssetKind,
+) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut size = 0u64;
+    if let Ok(entries) = db.list_assets().await {
+        for entry in entries.into_iter().filter(|entry| entry.kind == kind) {
+            if let Ok(meta) = tokio::fs::metadata(&entry.path).await {
+                count += 1;
+                size += meta.len();
+            }
         }
     }
+    (count, size)
+}
 
-    let blobs = state
-        .db
-        .list_metadata_json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let lyric_count = blobs.iter().filter(|b| has_lyrics(b)).count() as u64;
-    let metadata_count = blobs.iter().filter(|b| has_metadata(b)).count() as u64;
+/// Size and usage of every asset store the app keeps.
+#[tauri::command]
+pub async fn get_cache_stats(state: tauri::State<'_, AppState>) -> Result<Vec<CacheStat>, String> {
+    use crate::models::asset::AssetKind;
+
+    let (image_count, image_size) = dir_stats(&image_cache_dir()).await;
+    let (audio_count, audio_size) = asset_disk_stats(&state.db, AssetKind::Audio).await;
+    let (lyrics_count, lyrics_size) = asset_disk_stats(&state.db, AssetKind::Lyrics).await;
+    let (cover_count, cover_size) = asset_disk_stats(&state.db, AssetKind::Cover).await;
 
     Ok(vec![
         CacheStat {
@@ -1818,102 +1662,65 @@ pub async fn get_cache_stats(state: tauri::State<'_, AppState>) -> Result<Vec<Ca
             size: Some(audio_size),
         },
         CacheStat {
-            kind: "lyric".to_string(),
+            kind: "lyrics".to_string(),
             label: "歌词缓存".to_string(),
-            count: lyric_count,
-            size: None,
+            count: lyrics_count,
+            size: Some(lyrics_size),
         },
         CacheStat {
-            kind: "metadata".to_string(),
-            label: "元信息缓存".to_string(),
-            count: metadata_count,
-            size: None,
+            kind: "cover".to_string(),
+            label: "封面缓存".to_string(),
+            count: cover_count,
+            size: Some(cover_size),
         },
     ])
 }
 
-/// Empty one cache. Returns the number of items that were removed.
+/// Empty one asset store. Returns the number of items that were removed.
 #[tauri::command]
 pub async fn clear_cache_kind(
     state: tauri::State<'_, AppState>,
     kind: String,
 ) -> Result<u64, String> {
-    match kind.as_str() {
-        "image" => {
-            let dir = image_cache_dir();
-            let (count, _) = dir_stats(&dir).await;
-            if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
-                while let Ok(Some(entry)) = rd.next_entry().await {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
-                }
+    use crate::models::asset::AssetKind;
+
+    if kind == "image" {
+        let dir = image_cache_dir();
+        let (count, _) = dir_stats(&dir).await;
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let _ = tokio::fs::remove_file(entry.path()).await;
             }
-            Ok(count)
         }
-        "audio" => {
-            let entries = state
-                .db
-                .list_cache_entries()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut removed = 0u64;
-            for entry in &entries {
-                if tokio::fs::remove_file(&entry.path).await.is_ok() {
-                    removed += 1;
-                }
-            }
-            state
-                .db
-                .delete_all_cache_entries()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-        "lyric" => {
-            let songs = state
-                .db
-                .list_library_songs()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut removed = 0u64;
-            for song in songs {
-                if song.metadata.lyrics.as_deref().map(str::is_empty) == Some(false) {
-                    let mut updated = song.clone();
-                    updated.metadata.lyrics = None;
-                    state
-                        .db
-                        .upsert_song(&updated)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    removed += 1;
-                }
-            }
-            Ok(removed)
-        }
-        "metadata" => {
-            let songs = state
-                .db
-                .list_library_songs()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut removed = 0u64;
-            for song in songs {
-                let json = serde_json::to_string(&song.metadata).unwrap_or_default();
-                if !has_metadata(&json) {
-                    continue;
-                }
-                let mut updated = song.clone();
-                updated.metadata = Default::default();
-                state
-                    .db
-                    .upsert_song(&updated)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                removed += 1;
-            }
-            Ok(removed)
-        }
-        other => Err(format!("unknown cache kind: {other}")),
+        return Ok(count);
     }
+
+    let kind = AssetKind::parse(&kind)
+        .ok_or_else(|| format!("unknown cache kind: {kind}"))?;
+    let entries = state
+        .db
+        .list_assets()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut removed = 0u64;
+    for entry in entries.iter().filter(|entry| entry.kind == kind) {
+        if tokio::fs::remove_file(&entry.path).await.is_ok() {
+            removed += 1;
+        }
+    }
+    state
+        .db
+        .delete_all_assets(Some(kind))
+        .await
+        .map_err(|e| e.to_string())?;
+    if kind == AssetKind::Lyrics {
+        state
+            .db
+            .clear_lyrics_fts()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(removed)
 }
 
 /// One global shortcut to register: which action it triggers plus the
@@ -1981,58 +1788,6 @@ pub async fn save_last_played(
         .save_last_played(&song_id, position_secs)
         .await
         .map_err(|e| e.to_string())
-}
-
-// ── Online cache audit ───────────────────────────────────────────
-
-static CACHE_AUDIT_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Download every online song into the cache and write an audit report.
-///
-/// Long-running: the command starts a background task and returns immediately.
-/// Progress arrives as `vide:cache-audit-progress`, and completion as
-/// `vide:cache-audit-done` (or `vide:cache-audit-error`).
-#[tauri::command]
-pub async fn cache_audit_online_songs(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    if CACHE_AUDIT_RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("已有一个缓存任务在运行".to_string());
-    }
-
-    let db = state.db.clone();
-    let plugins = state.plugins.clone();
-    let data_dir = crate::app_data_dir();
-    let progress_app = app.clone();
-
-    tauri::async_runtime::spawn(async move {
-        let progress: Option<crate::features::batch_cache::AuditProgressFn> =
-            Some(std::sync::Arc::new(move |payload| {
-                let _ = progress_app.emit("vide:cache-audit-progress", &payload);
-            }));
-        let result = crate::features::batch_cache::cache_and_audit(
-            db,
-            plugins,
-            data_dir,
-            3,
-            progress,
-        )
-        .await;
-        match result {
-            Ok(report) => {
-                let _ = app.emit("vide:cache-audit-done", &report);
-            }
-            Err(error) => {
-                let _ = app.emit("vide:cache-audit-error", error);
-            }
-        }
-        CACHE_AUDIT_RUNNING.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
 }
 
 // ── Search ───────────────────────────────────────────────────────
@@ -2176,31 +1931,6 @@ pub async fn get_song_tags(
 #[tauri::command]
 pub async fn get_namespaces(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
     crate::features::tags::get_namespaces(&*state.db)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-// ── Playlists ─────────────────────────────────────────────────────
-
-#[tauri::command]
-pub async fn get_playlist(
-    state: tauri::State<'_, AppState>,
-    id: String,
-) -> Result<Option<crate::models::playlist::Playlist>, String> {
-    state
-        .db
-        .get_playlist(&crate::models::playlist::PlaylistId(id))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn list_playlists(
-    state: tauri::State<'_, AppState>,
-) -> Result<Vec<crate::models::playlist::Playlist>, String> {
-    state
-        .db
-        .list_playlists()
         .await
         .map_err(|e| e.to_string())
 }

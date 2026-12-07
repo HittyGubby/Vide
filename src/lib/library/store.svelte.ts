@@ -5,7 +5,6 @@ import type { Song } from "$lib/types";
 import {
   COLUMN_BY_SORT_FIELD,
   SORT_FIELD_BY_COLUMN,
-  sortSongs,
   type LibraryColumn,
 } from "$lib/library/sorting";
 
@@ -40,9 +39,9 @@ class LibraryStore {
     return { field: this.sortField, asc: this.sortAsc };
   });
 
-  sorted = $derived.by(() =>
-    sortSongs(this.songs, libraryQuery.sort, this.sortField, this.sortAsc),
-  );
+  // Core sorts the result set (SORT BY is part of the query); the UI must not
+  // sort a second time or the two implementations can disagree.
+  sorted = $derived(this.songs);
 
   /** Load once for this session; later mounts reuse the data. */
   async init(): Promise<void> {
@@ -67,7 +66,7 @@ class LibraryStore {
     this.loading = true;
     this.error = null;
     try {
-      const query = libraryQuery.filter.trim();
+      const query = libraryQuery.query.trim();
       const songs = query
         ? await invoke<Song[]>("search_songs", { query })
         : await invoke<Song[]>("list_library_songs");

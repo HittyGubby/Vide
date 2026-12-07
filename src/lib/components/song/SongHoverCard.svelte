@@ -136,7 +136,6 @@
     {#if song.metadata.album_override}
       <div class="kv"><span>专辑覆盖</span><b>{song.metadata.album_override}</b></div>
     {/if}
-    <div class="kv"><span>歌词</span><b>{song.metadata.lyrics ? song.metadata.lyrics.length + " 字" : "—"}</b></div>
     {#if song.metadata.notes}
       <div class="kv"><span>笔记</span><b>{song.metadata.notes}</b></div>
     {/if}

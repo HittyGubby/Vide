@@ -204,7 +204,11 @@ struct ServerState {
 
 fn media_path(state: &ServerState, song: &crate::models::Song) -> Option<PathBuf> {
     song.paths.iter().find(|path| path.is_file()).cloned().or_else(|| {
-        let candidate = state.data_dir.join("cache").join(format!("{}.media", song.id.0));
+        let candidate = state
+            .data_dir
+            .join("assets")
+            .join("audio")
+            .join(format!("{}.media", song.id.0));
         if candidate.is_file() {
             Some(candidate)
         } else {
@@ -378,11 +382,7 @@ async fn list_songs(
     let songs: Vec<_> = songs
         .into_iter()
         .map(|song| {
-            let mut value = public_song(song);
-            if let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) {
-                metadata.insert("lyrics".to_string(), Value::Null);
-            }
-            value
+            public_song(song)
         })
         .collect();
     Ok(Json(json!(songs)))
@@ -1754,47 +1754,35 @@ async fn cache_stats(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
+    use crate::models::asset::AssetKind;
+
     require_session(&state, &headers, None)?;
-    let entries = state
+    let assets = state
         .app
         .db
-        .list_cache_entries()
+        .list_assets()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut audio_count = 0u64;
-    let mut audio_size = 0u64;
-    for entry in &entries {
-        if let Ok(meta) = tokio::fs::metadata(&entry.path).await {
-            audio_count += 1;
-            audio_size += meta.len();
-        }
-    }
-    let songs = state
-        .app
-        .db
-        .list_library_songs()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut lyric_count = 0u64;
-    let mut metadata_count = 0u64;
-    for song in &songs {
-        if song.metadata.lyrics.as_deref().map(|value| !value.trim().is_empty()).unwrap_or(false) {
-            lyric_count += 1;
-        }
-        if serde_json::to_value(&song.metadata)
-            .ok()
-            .and_then(|value| value.as_object().map(|object| object.values().any(|value| !value.is_null())))
-            .unwrap_or(false)
-        {
-            metadata_count += 1;
+    let mut counts = [0u64; 3];
+    let mut sizes = [0u64; 3];
+    for asset in &assets {
+        let index = match asset.kind {
+            AssetKind::Audio => 0,
+            AssetKind::Lyrics => 1,
+            AssetKind::Cover => 2,
+            AssetKind::Metadata => continue,
+        };
+        if let Ok(meta) = tokio::fs::metadata(&asset.path).await {
+            counts[index] += 1;
+            sizes[index] += meta.len();
         }
     }
     let (image_count, image_size) = crate::features::ui::image_cache_stats().await;
     Ok(Json(json!([
         { "kind": "image", "label": "图片缓存", "count": image_count, "size": image_size },
-        { "kind": "audio", "label": "音频缓存", "count": audio_count, "size": audio_size },
-        { "kind": "lyric", "label": "歌词缓存", "count": lyric_count, "size": null },
-        { "kind": "metadata", "label": "元信息缓存", "count": metadata_count, "size": null },
+        { "kind": "audio", "label": "音频缓存", "count": counts[0], "size": sizes[0] },
+        { "kind": "lyrics", "label": "歌词缓存", "count": counts[1], "size": sizes[1] },
+        { "kind": "cover", "label": "封面缓存", "count": counts[2], "size": sizes[2] },
     ])))
 }
 
@@ -1810,24 +1798,24 @@ async fn clear_song_cache(
 ) -> Result<Json<Value>, StatusCode> {
     require_csrf(&state, &headers)?;
     let song_id = SongId(id);
-    let entries = state
+    let assets = state
         .app
         .db
-        .get_cache_entries(&song_id)
+        .get_assets(&song_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(entry) = entries.first() {
-        let _ = tokio::fs::remove_file(&entry.path).await;
-        let _ = tokio::fs::remove_file(entry.path.with_extension("tmp")).await;
+    for asset in &assets {
+        let _ = tokio::fs::remove_file(&asset.path).await;
+        let _ = tokio::fs::remove_file(asset.path.with_extension("tmp")).await;
     }
     state
         .app
         .db
-        .delete_cache_entry(&song_id)
+        .delete_assets_for_song(&song_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     audit(&state, "cache_clear_song", &song_id.0);
-    Ok(Json(json!({ "removed": entries.len() })))
+    Ok(Json(json!({ "removed": assets.len() })))
 }
 
 async fn clear_cache(
@@ -1835,66 +1823,38 @@ async fn clear_cache(
     headers: HeaderMap,
     Json(request): Json<CacheClearRequest>,
 ) -> Result<Json<Value>, StatusCode> {
+    use crate::models::asset::AssetKind;
+
     require_csrf(&state, &headers)?;
+    if request.kind == "image" {
+        return Ok(Json(json!({ "removed": 0 })));
+    }
+    let kind = AssetKind::parse(&request.kind).ok_or(StatusCode::BAD_REQUEST)?;
+    let assets = state
+        .app
+        .db
+        .list_assets()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut removed = 0u64;
-    match request.kind.as_str() {
-        "audio" => {
-            let entries = state
-                .app
-                .db
-                .list_cache_entries()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            for entry in &entries {
-                if tokio::fs::remove_file(&entry.path).await.is_ok() {
-                    removed += 1;
-                }
-            }
-            state
-                .app
-                .db
-                .delete_all_cache_entries()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for asset in assets.iter().filter(|asset| asset.kind == kind) {
+        if tokio::fs::remove_file(&asset.path).await.is_ok() {
+            removed += 1;
         }
-        "lyric" => {
-            let songs = state
-                .app
-                .db
-                .list_library_songs()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            for song in songs {
-                if song.metadata.lyrics.as_deref().map(|value| !value.trim().is_empty()).unwrap_or(false) {
-                    let mut updated = song;
-                    updated.metadata.lyrics = None;
-                    state.app.db.upsert_song(&updated).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                    removed += 1;
-                }
-            }
-        }
-        "metadata" => {
-            let songs = state
-                .app
-                .db
-                .list_library_songs()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            for song in songs {
-                let has_metadata = serde_json::to_value(&song.metadata)
-                    .ok()
-                    .and_then(|value| value.as_object().map(|object| object.values().any(|value| !value.is_null())))
-                    .unwrap_or(false);
-                if has_metadata {
-                    let mut updated = song;
-                    updated.metadata = Default::default();
-                    state.app.db.upsert_song(&updated).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                    removed += 1;
-                }
-            }
-        }
-        "image" => {}
-        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    state
+        .app
+        .db
+        .delete_all_assets(Some(kind))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if kind == AssetKind::Lyrics {
+        state
+            .app
+            .db
+            .clear_lyrics_fts()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     audit(&state, "cache_clear", &request.kind);
     Ok(Json(json!({ "removed": removed })))
@@ -2227,45 +2187,17 @@ async fn lyrics(
     if !state.public_media {
         require_session(&state, &headers, None)?;
     }
-    let mut song = state
-        .app
-        .db
-        .get_song(&SongId(id))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if let Some(lyrics) = &song.metadata.lyrics {
-        if !lyrics.is_empty() {
-            return Ok(Json(json!(lyrics)));
-        }
-    }
-
-    if let Some(path) = song.paths.iter().find(|path| path.exists()) {
-        if let Ok(file_meta) = crate::features::metadata::extract_file_metadata(path) {
-            if let Some(lyrics) = file_meta.lyrics {
-                if !lyrics.is_empty() {
-                    song.metadata.lyrics = Some(lyrics.clone());
-                    let _ = state.app.db.upsert_song(&song).await;
-                    return Ok(Json(json!(lyrics)));
-                }
-            }
-        }
-    }
-
-    if let Some(plugins) = state.app.plugins.as_ref() {
-        if let Some(source) = song.sources.first() {
-            if let Ok(Some(lyrics)) = plugins.lyrics(&source.platform, &source.id).await {
-                if !lyrics.text.is_empty() {
-                    song.metadata.lyrics = Some(lyrics.text.clone());
-                    let _ = state.app.db.upsert_song(&song).await;
-                    return Ok(Json(json!(lyrics.text)));
-                }
-            }
-        }
-    }
-
-    Ok(Json(Value::Null))
+    let text = crate::features::lyrics::fetch_lyrics(
+        &state.app.db,
+        state.app.plugins.as_deref(),
+        &SongId(id),
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(match text {
+        Some(text) => Value::String(text),
+        None => Value::Null,
+    }))
 }
 
 fn build_router(state: ServerState) -> Router {

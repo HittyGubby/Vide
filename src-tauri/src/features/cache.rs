@@ -5,8 +5,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tracing::warn;
 
 use crate::infra::db::Database;
-use crate::infra::fs::ensure_cache_dir;
-use crate::models::cache::CacheEntry;
+use crate::models::asset::{AssetEntry, AssetKind};
 use crate::models::song::SongId;
 
 /// Manages on-disk media cache.
@@ -16,7 +15,7 @@ use crate::models::song::SongId;
 #[derive(Clone)]
 pub struct CacheManager {
     db: Database,
-    cache_dir: PathBuf,
+    audio_dir: PathBuf,
 }
 
 /// Handle returned when a pipe stream starts writing into the cache.
@@ -31,8 +30,9 @@ impl CacheManager {
     /// Create a new CacheManager rooted at `base/cache/`.
     /// The cache directory is created if it doesn't exist.
     pub async fn new(db: Database, base: &Path) -> io::Result<Self> {
-        let cache_dir = ensure_cache_dir(base)?;
-        Ok(CacheManager { db, cache_dir })
+        let audio_dir = base.join("assets").join("audio");
+        std::fs::create_dir_all(&audio_dir)?;
+        Ok(CacheManager { db, audio_dir })
     }
 
     /// Return the underlying database reference.
@@ -42,7 +42,7 @@ impl CacheManager {
 
     /// Path to the cached media file for a given song.
     fn media_path(&self, song_id: &SongId) -> PathBuf {
-        self.cache_dir.join(format!("{}.media", song_id.0))
+        self.audio_dir.join(format!("{}.media", song_id.0))
     }
 
     /// Write media data into the cache and create a DB entry.
@@ -69,17 +69,19 @@ impl CacheManager {
                 .unwrap_or_default()
                 .as_secs();
 
-            let entry = CacheEntry {
+            let entry = AssetEntry {
                 song_id: song_id.clone(),
+                kind: AssetKind::Audio,
                 path: dest.clone(),
                 size: copied,
                 source: source.to_string(),
                 last_used: now,
                 valid: true,
+                mtime: 0,
             };
 
             self.db
-                .upsert_cache_entry(&entry)
+                .upsert_asset(&entry)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
@@ -93,11 +95,14 @@ impl CacheManager {
     pub async fn get_cached(&self, song_id: &SongId) -> io::Result<Option<PathBuf>> {
         let entries = self
             .db
-            .get_cache_entries(song_id)
+            .get_assets(song_id)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-        if let Some(entry) = entries.into_iter().find(|e| e.valid) {
+        if let Some(entry) = entries
+            .into_iter()
+            .find(|e| e.kind == AssetKind::Audio && e.valid)
+        {
             // A cache entry is only useful if the file exists, is non-empty,
             // and still has the size recorded when it was written. This makes
             // "download" fall back to a fresh request for truncated or
@@ -200,15 +205,17 @@ impl CacheManager {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let entry = CacheEntry {
+            let entry = AssetEntry {
                 song_id: song,
+                kind: AssetKind::Audio,
                 path: dest_for_task,
                 size: total,
                 source,
                 last_used: now,
                 valid: true,
+                mtime: 0,
             };
-            let _ = db.upsert_cache_entry(&entry).await;
+            let _ = db.upsert_asset(&entry).await;
         });
 
         Ok(StartedStream {
@@ -229,6 +236,33 @@ impl CacheManager {
         song_id: &SongId,
         descriptor: &crate::features::plugin::types::StreamDescriptor,
     ) -> io::Result<PathBuf> {
+        self.download_impl(song_id, descriptor, true).await
+    }
+
+    /// Explicit replacement download (admin --force). Normal playback and
+    /// automatic caching must use download_from_descriptor, which respects an
+    /// existing valid cache.
+    pub async fn download_from_descriptor_forced(
+        &self,
+        song_id: &SongId,
+        descriptor: &crate::features::plugin::types::StreamDescriptor,
+    ) -> io::Result<PathBuf> {
+        self.download_impl(song_id, descriptor, false).await
+    }
+
+    async fn download_impl(
+        &self,
+        song_id: &SongId,
+        descriptor: &crate::features::plugin::types::StreamDescriptor,
+        respect_cache: bool,
+    ) -> io::Result<PathBuf> {
+        // Never overwrite an existing valid cache from an automatic download.
+        // Replacement is an explicit admin import/replace operation.
+        if respect_cache {
+            if let Ok(Some(path)) = self.get_cached(song_id).await {
+                return Ok(path);
+            }
+        }
         match descriptor {
             crate::features::plugin::types::StreamDescriptor::UrlStream {
                 id, url, headers, ..
@@ -304,16 +338,18 @@ impl CacheManager {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let entry = CacheEntry {
+                let entry = AssetEntry {
                     song_id: song_id.clone(),
+                    kind: AssetKind::Audio,
                     path: dest.clone(),
                     size: total,
                     source: id.clone(),
                     last_used: now,
                     valid: true,
+                    mtime: 0,
                 };
                 self.db
-                    .upsert_cache_entry(&entry)
+                    .upsert_asset(&entry)
                     .await
                     .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
@@ -326,10 +362,7 @@ impl CacheManager {
     /// Mark a cache entry as invalid (stale or corrupted).
     /// Does not delete the file — the eviction cycle handles that.
     pub async fn invalidate(&self, song_id: &SongId) {
-        let entries = self
-            .db
-            .get_cache_entries(song_id)
-            .await;
+        let entries = self.db.get_assets(song_id).await;
 
         if let Ok(entries) = entries {
             for entry in entries {
@@ -337,9 +370,9 @@ impl CacheManager {
                 e.valid = false;
                 let _ = self
                     .db
-                    .upsert_cache_entry(&e)
+                    .upsert_asset(&e)
                     .await
-                    .map_err(|e| warn!("failed to update cache entry: {e}"));
+                    .map_err(|e| warn!("failed to update asset: {e}"));
             }
         }
     }
@@ -351,13 +384,13 @@ impl CacheManager {
         let _ = std::fs::remove_file(path.with_extension("tmp"));
 
         self.db
-            .delete_cache_entry(song_id)
+            .delete_asset(song_id, AssetKind::Audio)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
     }
 
     /// Update `last_used` for a cache entry.
-    async fn touch(&self, entry: &CacheEntry) {
+    async fn touch(&self, entry: &AssetEntry) {
         use std::time::SystemTime;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -368,9 +401,9 @@ impl CacheManager {
         e.last_used = now;
         let _ = self
             .db
-            .upsert_cache_entry(&e)
+            .upsert_asset(&e)
             .await
-            .map_err(|e| warn!("failed to touch cache entry: {e}"));
+            .map_err(|e| warn!("failed to touch asset: {e}"));
     }
 
     /// Evict cache entries until total size is ≤ `target_bytes`.
@@ -380,7 +413,7 @@ impl CacheManager {
     pub async fn evict(&self, target_bytes: u64) -> io::Result<u64> {
         let entries = self
             .db
-            .list_cache_entries()
+            .list_assets()
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
@@ -401,7 +434,7 @@ impl CacheManager {
         }
         if freed > 0 {
             self.db
-                .delete_invalid_cache_entries()
+                .delete_invalid_assets()
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
@@ -412,7 +445,7 @@ impl CacheManager {
         // Phase 2: LRU eviction among valid entries
         let valid_entries = self
             .db
-            .list_cache_entries_lru()
+            .list_assets_lru(AssetKind::Audio)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
@@ -424,7 +457,7 @@ impl CacheManager {
             freed += entry.size;
 
             self.db
-                .delete_cache_entry(&entry.song_id)
+                .delete_asset(&entry.song_id, AssetKind::Audio)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
