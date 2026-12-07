@@ -244,10 +244,19 @@ fn require_session(state: &ServerState, headers: &HeaderMap, csrf: Option<&str>)
 }
 
 fn require_csrf(state: &ServerState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    // Session first (401 when anonymous), then a mandatory CSRF header (403):
+    // an optional check would let a cookie-borne request through with the
+    // header simply omitted.
+    let token = require_session(state, headers, None)?;
+    let expected = state.auth.session(&token).ok_or(StatusCode::UNAUTHORIZED)?;
     let csrf = headers
         .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok());
-    require_session(state, headers, csrf).map(|_| ())
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if csrf != expected {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
 fn audit(state: &ServerState, action: &str, detail: &str) {
@@ -351,7 +360,13 @@ fn public_song(mut song: crate::models::Song) -> Value {
     value
 }
 
-async fn list_songs(State(state): State<ServerState>) -> Result<Json<Value>, StatusCode> {
+async fn list_songs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let songs = state
         .app
         .db
@@ -374,7 +389,13 @@ async fn list_songs(State(state): State<ServerState>) -> Result<Json<Value>, Sta
 }
 
 /// Full song payloads for the JSON export (lyrics included).
-async fn export_songs(State(state): State<ServerState>) -> Result<Json<Value>, StatusCode> {
+async fn export_songs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let songs = state
         .app
         .db
@@ -387,8 +408,12 @@ async fn export_songs(State(state): State<ServerState>) -> Result<Json<Value>, S
 
 async fn get_song(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let song = state
         .app
         .db
@@ -408,8 +433,12 @@ struct SearchQuery {
 
 async fn search(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let songs = crate::features::search::search(&state.app.db, &query.q)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -453,7 +482,14 @@ struct ImageQuery {
 /// Covers are cached on disk (keyed by URL + referer) so every client of this
 /// server, not just the browser that fetched it first, gets the local copy.
 /// The browser still applies its own HTTP cache on top.
-async fn image_proxy(Query(query): Query<ImageQuery>) -> Result<Response, StatusCode> {
+async fn image_proxy(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ImageQuery>,
+) -> Result<Response, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     if !query.url.starts_with("http://") && !query.url.starts_with("https://") {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -474,13 +510,13 @@ async fn image_proxy(Query(query): Query<ImageQuery>) -> Result<Response, Status
     .to_string();
     let dir = crate::features::ui::image_cache_dir();
     let data_path = dir.join(&key);
-    let type_path = dir.join(format!("{key}.type"));
 
-    if let (Ok(bytes), Ok(content_type)) = (
-        tokio::fs::read(&data_path).await,
-        tokio::fs::read_to_string(&type_path).await,
-    ) {
-        return image_response(content_type.trim(), bytes);
+    if let Ok(bytes) = tokio::fs::read(&data_path).await {
+        if let Some(content_type) = sniff_image_type(&bytes) {
+            return image_response(content_type, bytes);
+        }
+        // Unrecognizable payload: drop it and refetch.
+        let _ = tokio::fs::remove_file(&data_path).await;
     }
 
     let client = reqwest::Client::builder()
@@ -522,9 +558,35 @@ async fn image_proxy(Query(query): Query<ImageQuery>) -> Result<Response, Status
     // Best effort: a read-only cache directory must not break image loading.
     let _ = tokio::fs::create_dir_all(&dir).await;
     let _ = tokio::fs::write(&data_path, &bytes).await;
-    let _ = tokio::fs::write(&type_path, &content_type).await;
 
     image_response(&content_type, bytes)
+}
+
+/// Derive the MIME type from the payload itself, so the cache can keep one
+/// file per image instead of a data file plus a `.type` sidecar.
+fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        match &bytes[8..12] {
+            b"avif" | b"avis" => return Some("image/avif"),
+            _ => {}
+        }
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
 }
 
 fn image_response(content_type: &str, bytes: Vec<u8>) -> Result<Response, StatusCode> {
@@ -706,7 +768,13 @@ async fn set_play_mode(
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 
-async fn player_status(State(state): State<ServerState>) -> Json<Value> {
+async fn player_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let cached = state
         .app
         .player_status
@@ -736,13 +804,20 @@ async fn player_status(State(state): State<ServerState>) -> Json<Value> {
             }
         }
     }
-    Json(serde_json::to_value(status).unwrap_or_default())
+    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 
 async fn player_stream(
     State(state): State<ServerState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>> {
-    sse_stream(state.sse_tx.subscribe())
+    headers: HeaderMap,
+) -> Result<
+    Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>,
+    StatusCode,
+> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
+    Ok(sse_stream(state.sse_tx.subscribe()))
 }
 
 #[derive(Deserialize)]
@@ -1024,8 +1099,12 @@ struct OnlineSearchRequest {
 
 async fn search_online(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(request): Json<OnlineSearchRequest>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let plugins = state
         .app
         .plugins
@@ -1552,11 +1631,10 @@ async fn play_online_results(
     headers: HeaderMap,
     Json(request): Json<PlayOnlineRequest>,
 ) -> Result<Json<Value>, StatusCode> {
-    // Search result playback is part of the public search experience when
-    // media is public. Private servers still require a session.
-    if !state.public_media {
-        require_csrf(&state, &headers)?;
-    }
+    // Server-side playback mutates this host's player (mpv). Browser and Tauri
+    // clients play through Web Audio via resolve_song, so only an
+    // authenticated server-mode client ever reaches this endpoint.
+    require_csrf(&state, &headers)?;
     let mut ids = Vec::with_capacity(request.results.len());
     for item in &request.results {
         let song = ensure_online_song(&state, &item.platform, &item.source_id).await?;
@@ -1573,8 +1651,12 @@ async fn play_online_results(
 
 async fn song_tags(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let tags = crate::features::tags::get_song_tags(&state.app.db, &SongId(id))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1611,14 +1693,26 @@ async fn remove_tag_history(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn namespaces(State(state): State<ServerState>) -> Result<Json<Value>, StatusCode> {
+async fn namespaces(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let values = crate::features::tags::get_namespaces(&state.app.db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!(values)))
 }
 
-async fn meta_tags(State(state): State<ServerState>) -> Result<Json<Value>, StatusCode> {
+async fn meta_tags(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let values = crate::features::tags::get_meta_tags(&state.app.db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1635,8 +1729,12 @@ struct TagValuesQuery {
 
 async fn tag_values(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Query(query): Query<TagValuesQuery>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let values = state
         .app
         .db
@@ -2123,8 +2221,12 @@ async fn player_toggle(
 
 async fn lyrics(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
+    if !state.public_media {
+        require_session(&state, &headers, None)?;
+    }
     let mut song = state
         .app
         .db
