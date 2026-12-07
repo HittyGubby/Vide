@@ -464,23 +464,35 @@ impl AdminContext {
         songs: &[Song],
         kinds: &[AssetKind],
         force: bool,
+        concurrency: usize,
     ) -> AdminResult<Vec<Value>> {
+        use futures::stream::{self, StreamExt};
+
         let plugins = self
             .plugins
             .as_ref()
             .ok_or_else(|| AdminError::new("plugin_error", "plugin system unavailable"))?;
-        let mut results = Vec::new();
-        for song in songs {
-            let mut result = json!({"song_id": song.id.0, "kinds": []});
-            let mut entries = Vec::new();
-            for kind in kinds {
-                let outcome = self.cache_one(song, *kind, force, plugins).await;
-                entries.push(outcome);
-            }
-            result["kinds"] = Value::Array(entries);
-            results.push(result);
-        }
-        Ok(results)
+        let concurrency = concurrency.clamp(1, 16);
+
+        // Songs are independent; kinds within one song stay ordered so an
+        // audio cache is not raced by lyrics/cover work for the same row.
+        let mut results: Vec<(usize, Value)> = stream::iter(songs.iter().enumerate())
+            .map(|(index, song)| async move {
+                let mut entries = Vec::new();
+                for kind in kinds {
+                    entries.push(self.cache_one(song, *kind, force, plugins).await);
+                }
+                (
+                    index,
+                    json!({"song_id": song.id.0, "kinds": entries}),
+                )
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+        results.sort_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, value)| value).collect())
     }
 
     async fn cache_one(

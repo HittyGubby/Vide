@@ -25,7 +25,7 @@ Usage:
   set delete ID... [--dry-run] [--keep-cache]
   set config --json JSON [--dry-run]
 
-  run cache add    (--id ID... | --query Q) --kind audio,lyrics,cover [--force]
+  run cache add    (--id ID... | --query Q) --kind audio,lyrics,cover [--force] [--concurrency N]
   run cache import --song ID --kind audio|lyrics|cover --file FILE [--replace]
   run cache verify (--id ID... | --query Q) [--kind ...]
   run cache clear  (--id ID... | --query Q) [--kind ...]
@@ -339,7 +339,12 @@ async fn run(mut args: Vec<String>, globals: Globals) -> AdminResult<()> {
                             let songs = ctx
                                 .select_songs(&selector.ids, selector.query.as_deref())
                                 .await?;
-                            let result = ctx.cache_add(&songs, &kinds, flag(&args, "--force")).await?;
+                            let concurrency = value_of(&args, "--concurrency")
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or(4);
+                            let result = ctx
+                                .cache_add(&songs, &kinds, flag(&args, "--force"), concurrency)
+                                .await?;
                             output(&Value::Array(result), &globals)?;
                         }
                         "import" => {
@@ -405,10 +410,6 @@ async fn run(mut args: Vec<String>, globals: Globals) -> AdminResult<()> {
                     }
                     let result = ctx.reload_plugins().await?;
                     output(&result, &globals)?;
-                }
-                "migrate" => {
-                    let status = ctx.get_status().await?;
-                    output(&json!({"storage_version": status["storage_version"], "assets": status["assets"]}), &globals)?;
                 }
                 other => return Err(AdminError::invalid(format!("unknown run command: {other}"))),
             }
@@ -617,8 +618,13 @@ async fn dispatch_op(
                 .select_songs(&ids, query_param(params).as_deref())
                 .await?;
             let kinds = kinds_param(params, &[AssetKind::Audio])?;
+            let concurrency = params
+                .get("concurrency")
+                .and_then(Value::as_u64)
+                .unwrap_or(4) as usize;
             Ok(Value::Array(
-                ctx.cache_add(&songs, &kinds, bool_param(params, "force")).await?,
+                ctx.cache_add(&songs, &kinds, bool_param(params, "force"), concurrency)
+                    .await?,
             ))
         }
         "run.cache.import" => {
@@ -680,13 +686,6 @@ async fn dispatch_op(
             ctx.import(std::path::Path::new(file)).await
         }
         "run.plugins.reload" => ctx.reload_plugins().await,
-        "run.migrate" => {
-            let status = ctx.get_status().await?;
-            Ok(json!({
-                "storage_version": status["storage_version"],
-                "assets": status["assets"],
-            }))
-        }
         other => Err(AdminError::invalid(format!("unknown op: {other}"))),
     }
 }

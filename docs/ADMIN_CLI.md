@@ -12,8 +12,9 @@ The client does not carry management UI; use this binary from scripts.
     vide-admin --data-dir ~/.local/share/vide get status --pretty
 
 Default data dir is the platform app data dir (for example
-~/.local/share/vide). Stop the desktop app and vide.service before running
-migrations or bulk writes against the same database.
+~/.local/share/vide). One-time storage migration runs automatically on open
+when the schema version is old; it is not a CLI command. Stop the desktop app
+and vide.service before bulk writes against the same database.
 
 ## Output contract
 
@@ -77,7 +78,7 @@ Examples:
 
 ## run
 
-    run cache add    (--id ID... | --query Q) --kind audio,lyrics,cover,metadata [--force]
+    run cache add    (--id ID... | --query Q) --kind audio,lyrics,cover,metadata [--force] [--concurrency N]
     run cache import --song ID --kind audio|lyrics|cover --file FILE [--replace]
     run cache verify (--id ID... | --query Q) [--kind ...]
     run cache clear  (--id ID... | --query Q) [--kind ...]
@@ -90,7 +91,8 @@ Examples:
 Cache semantics:
 
 - add fetches from the plugin. An existing valid cache is reused (hit);
-  --force is the only way to replace it.
+  --force is the only way to replace it. Songs run concurrently with
+  --concurrency (default 4, max 16); kinds within one song stay ordered.
 - import brings a user file into the asset store. Without --replace an
   existing valid asset is a conflict.
 - Automatic playback/cache paths never overwrite an existing valid cache and
